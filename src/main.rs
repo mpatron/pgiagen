@@ -1,3 +1,7 @@
+//! Génère un script SQL de données à partir d'une base source, sans la modifier.
+//! Les lignes existantes servent de modèles; les clés générées sont omises et
+//! les tables dont les contraintes uniques ne peuvent être respectées sont ignorées.
+
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -10,76 +14,95 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use postgres::{Client, Config};
 
+// Regroupe au plus 100 lignes dans chaque instruction INSERT.
 const INSERT_BATCH_SIZE: usize = 100;
+// Ces commandes encadrent les INSERT dans une transaction unique.
 const BEGIN: &str = "BEGIN;\n";
 const COMMIT: &str = "COMMIT;\n";
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Generate a data-only SQL file of a requested size")]
+#[command(
+    version,
+    about = "Génère un fichier SQL de données d'une taille donnée"
+)]
 struct Args {
-    /// Desired SQL file size (for example: 200Mo, 1GiB, 5000000B)
+    /// Taille cible du fichier SQL (par exemple : 200Mo, 1GiB, 5000000B)
     #[arg(long, value_parser = parse_size)]
     size: u64,
 
-    /// PostgreSQL server host
+    /// Hôte PostgreSQL utilisé pour la connexion réseau
     #[arg(long, env = "PGHOST", default_value = "localhost")]
     host: String,
 
-    /// PostgreSQL server port
+    /// Port du serveur PostgreSQL
     #[arg(long, env = "PGPORT", default_value_t = 5432)]
     port: u16,
 
-    /// PostgreSQL username
+    /// Nom de l'utilisateur PostgreSQL
     #[arg(long, env = "PGUSER")]
     username: String,
 
-    /// PostgreSQL password; prefer the PGPASSWORD environment variable
+    /// Mot de passe PostgreSQL; préférer la variable d'environnement PGPASSWORD
     #[arg(long, env = "PGPASSWORD", hide_env_values = true)]
     password: Option<String>,
 
-    /// Trusted PEM CA certificate for servers using a private or self-signed CA
+    /// Certificat CA PEM de confiance si le serveur utilise une CA privée
     #[arg(long, env = "PGSSLROOTCERT")]
     ssl_root_cert: Option<PathBuf>,
 
-    /// Expected DNS name in the TLS certificate when it differs from --host
+    /// Nom DNS attendu dans le certificat TLS s'il diffère de --host
     #[arg(long)]
     ssl_hostname: Option<String>,
 
-    /// Source database to read
+    /// Base source à lire
     #[arg(long, env = "PGDATABASE")]
     database: String,
 
-    /// Schema to inspect
+    /// Schéma PostgreSQL à inspecter
     #[arg(long, default_value = "public")]
     schema: String,
 
-    /// Write to a file instead of standard output
+    /// Chemin de sortie; par défaut, le SQL est écrit sur stdout
     #[arg(short, long)]
     output: Option<PathBuf>,
 }
 
+/// Métadonnées de colonne nécessaires pour décider comment la dupliquer.
 #[derive(Debug)]
 struct Column {
+    /// Nom de la colonne dans la table.
     name: String,
+    /// Indique si la colonne peut être fournie dans la liste des INSERT.
     insertable: bool,
+    /// Indique si PostgreSQL lui attribue une nouvelle valeur à chaque insertion.
     auto_increment: bool,
 }
 
+/// Modèle des INSERT pour une table et les tuples copiés depuis la source.
 struct TablePlan {
+    /// Début commun aux INSERT, avec les identifiants de table et de colonnes.
     insert_prefix: String,
+    /// Valeurs SQL sérialisées des lignes sources, réutilisées en boucle.
     tuples: Vec<String>,
 }
 
+/// Plans utilisables et tables ignorées avec leur motif.
 struct LoadedTables {
+    /// Modèles nécessaires pour construire les INSERT.
     plans: Vec<TablePlan>,
+    /// Nom qualifié et explication pour les tables non duplicables.
     skipped: Vec<(String, String)>,
 }
 
+/// Mesures utiles pour confirmer la génération sur stderr.
 struct GenerationStats {
+    /// Nombre total d'octets écrits, padding compris.
     bytes_written: u64,
+    /// Nombre de lignes fournies dans les clauses VALUES.
     rows_written: u64,
 }
 
+/// Lit les données source, prépare la connexion TLS puis écrit le fichier SQL.
 fn main() -> Result<()> {
     let args = Args::parse();
     let mut config = Config::new();
@@ -97,6 +120,7 @@ fn main() -> Result<()> {
         config.password(password);
     }
 
+    // Le certificat CA fourni s'ajoute aux autorités déjà approuvées par le système.
     let mut tls_builder = native_tls::TlsConnector::builder();
     if let Some(path) = &args.ssl_root_cert {
         let pem = fs::read(path)
@@ -113,11 +137,13 @@ fn main() -> Result<()> {
              if the certificate DNS name differs from --host, set --ssl-hostname",
     )?;
 
+    // Toutes les lectures de la base ont lieu avant de commencer à écrire le SQL.
     let loaded_tables = load_table_plans(&mut client, &args.schema)?;
     for (table, reason) in &loaded_tables.skipped {
         eprintln!("Skipping {table}: {reason}");
     }
 
+    // Le même générateur sert aux deux destinations; BufWriter limite les écritures système.
     let stats = if let Some(path) = args.output {
         let file = File::create(&path)
             .with_context(|| format!("could not create output file {}", path.display()))?;
@@ -140,6 +166,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Sépare l'adresse utilisée pour TCP du nom DNS à vérifier dans le certificat TLS.
 fn configure_hosts(
     config: &mut Config,
     host: &str,
@@ -151,9 +178,14 @@ fn configure_hosts(
         return Ok(());
     };
 
+    // Le nom TLS peut différer de l'adresse publique : on résout celle-ci pour
+    // la connexion TCP, puis on garde le nom interne pour vérifier le certificat.
+    // Résoudre explicitement l'hôte est nécessaire uniquement quand le nom TLS
+    // demandé est différent : chaque IP est alors associée au nom du certificat.
     let resolved_addresses = (host, port)
         .to_socket_addrs()
         .with_context(|| format!("could not resolve PostgreSQL host {host}"))?;
+    // Une même IP peut apparaître plusieurs fois dans les réponses DNS.
     let mut seen_addresses = HashSet::new();
     let addresses: Vec<IpAddr> = resolved_addresses
         .map(|address| address.ip())
@@ -163,13 +195,17 @@ fn configure_hosts(
         bail!("PostgreSQL host {host} resolved to no IP addresses");
     }
 
+    // Chaque IP conserve le même nom attendu dans le certificat.
     for address in addresses {
         config.host(ssl_hostname).hostaddr(address);
     }
     Ok(())
 }
 
+/// Inspecte le catalogue PostgreSQL et construit les modèles d'INSERT sûrs.
 fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
+    // On visite les tables physiques et les racines partitionnées, pas les vues
+    // ni les partitions enfants qui seraient déjà lues via leur table parente.
     let tables = client.query(
         "SELECT c.oid, n.nspname, c.relname
          FROM pg_catalog.pg_class AS c
@@ -181,6 +217,7 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
         &[&schema],
     )?;
 
+    // Le motif de chaque table ignorée sera remonté à l'utilisateur sur stderr.
     let mut plans = Vec::new();
     let mut skipped = Vec::new();
 
@@ -194,6 +231,8 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
             quote_identifier(&table_name)
         );
 
+        // Le catalogue distingue les colonnes identity, calculées et séquencées
+        // des colonnes à recopier dans le script.
         let column_rows = client.query(
             "SELECT a.attname,
                     a.attidentity::text AS identity_kind,
@@ -216,6 +255,8 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
                 let generated_kind: String = row.get("generated_kind");
                 let default_expr: String = row.get("default_expr");
                 let sequence_default = default_expr.trim_start().starts_with("nextval(");
+                // Les clés automatiques doivent être omises pour que PostgreSQL
+                // en génère de nouvelles; les colonnes calculées le sont aussi.
                 let auto_increment = !identity_kind.is_empty() || sequence_default;
                 let insertable =
                     identity_kind.is_empty() && generated_kind.is_empty() && !sequence_default;
@@ -228,12 +269,14 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
             })
             .collect();
 
+        // Seules les clés automatiques peuvent être omises pour éviter les doublons.
         let generated_key_columns: HashSet<&str> = columns
             .iter()
             .filter(|column| column.auto_increment)
             .map(|column| column.name.as_str())
             .collect();
 
+        // indnkeyatts exclut les colonnes INCLUDE, qui ne participent pas à l'unicité.
         let indexes = client.query(
             "SELECT i.indpred IS NOT NULL AS is_partial,
                     i.indexprs IS NOT NULL AS has_expressions,
@@ -263,6 +306,8 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
                     .all(|column| generated_key_columns.contains(column.as_str()))
         });
 
+        // Répéter une valeur sur un index unique non généré ferait échouer
+        // l'INSERT; les index complexes sont ignorés par prudence.
         if unsafe_unique_index {
             skipped.push((
                 qualified_name,
@@ -271,6 +316,7 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
             continue;
         }
 
+        // Les contraintes EXCLUDE peuvent aussi rejeter une copie identique.
         let has_exclusion_constraint: bool = client
             .query_one(
                 "SELECT EXISTS (
@@ -286,6 +332,7 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
             continue;
         }
 
+        // Sans colonne à fournir, cette version ne tente pas de synthétiser une ligne.
         let insertable_columns: Vec<&Column> =
             columns.iter().filter(|column| column.insertable).collect();
         if insertable_columns.is_empty() {
@@ -293,12 +340,16 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
             continue;
         }
 
+        // La conversion en texte permet de sérialiser les types PostgreSQL avec
+        // leurs propres formats d'entrée lors de la réexécution des INSERT.
         let select_list = insertable_columns
             .iter()
             .map(|column| format!("{}::text", quote_identifier(&column.name)))
             .collect::<Vec<_>>()
             .join(", ");
         let select_sql = format!("SELECT {select_list} FROM {qualified_name}");
+        // Les valeurs non générées, y compris les clés étrangères, restent
+        // celles des lignes sources afin que leurs références restent valides.
         let source_rows = client
             .query(&select_sql, &[])
             .with_context(|| format!("could not read rows from {qualified_name}"))?;
@@ -308,6 +359,7 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
             continue;
         }
 
+        // Chaque valeur non NULL sera protégée par quote_literal avant d'être écrite.
         let tuples = source_rows
             .iter()
             .map(|row| {
@@ -318,6 +370,8 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
             })
             .collect();
 
+        // Les colonnes générées sont absentes de cette liste et seront produites
+        // par les valeurs par défaut de la base cible.
         let insert_columns = insertable_columns
             .iter()
             .map(|column| quote_identifier(&column.name))
@@ -333,6 +387,7 @@ fn load_table_plans(client: &mut Client, schema: &str) -> Result<LoadedTables> {
     Ok(LoadedTables { plans, skipped })
 }
 
+/// Écrit des INSERT jusqu'à atteindre exactement target_size octets.
 fn generate_sql<W: Write>(
     plans: &[TablePlan],
     target_size: u64,
@@ -342,6 +397,7 @@ fn generate_sql<W: Write>(
         bail!("no tables can be safely expanded in the selected schema");
     }
 
+    // Vérifier qu'au moins une ligne tient avant d'écrire le début du script.
     let smallest_insert = plans
         .iter()
         .map(|plan| render_statement(plan, 0, 1))
@@ -355,21 +411,27 @@ fn generate_sql<W: Write>(
     }
 
     writer.write_all(BEGIN.as_bytes())?;
+    // offsets mémorise où reprendre les tuples de chaque table; cursor répartit
+    // les INSERT entre les tables disponibles.
     let mut bytes_written = BEGIN.len() as u64;
     let mut rows_written = 0_u64;
     let mut offsets = vec![0_usize; plans.len()];
     let mut cursor = 0_usize;
     let mut tables_without_progress = 0_usize;
 
+    // Une ronde complète sans INSERT possible signifie que le reste ne peut
+    // accueillir aucun tuple; il sera complété par un commentaire SQL.
     while tables_without_progress < plans.len() {
         let table_index = cursor % plans.len();
         cursor += 1;
         let plan = &plans[table_index];
+        // Garder la place pour COMMIT garantit un script transactionnel complet.
         let available = target_size - bytes_written - COMMIT.len() as u64;
         let max_count = INSERT_BATCH_SIZE;
         let mut statement = None;
         let mut selected_count = 0;
 
+        // Tester du plus gros lot au plus petit pour remplir l'espace disponible.
         for count in (1..=max_count).rev() {
             let candidate = render_statement(plan, offsets[table_index], count);
             if candidate.len() as u64 <= available {
@@ -383,6 +445,7 @@ fn generate_sql<W: Write>(
             writer.write_all(statement.as_bytes())?;
             bytes_written += statement.len() as u64;
             rows_written += selected_count as u64;
+            // Le modulo permet de recommencer au début des lignes sources.
             offsets[table_index] = (offsets[table_index] + selected_count) % plan.tuples.len();
             tables_without_progress = 0;
         } else {
@@ -404,18 +467,21 @@ fn generate_sql<W: Write>(
     })
 }
 
+/// Assemble un INSERT multi-lignes en repartant du tuple indiqué par offset.
 fn render_statement(plan: &TablePlan, offset: usize, count: usize) -> String {
     let mut statement = plan.insert_prefix.clone();
     for row_index in 0..count {
         if row_index > 0 {
             statement.push_str(",\n  ");
         }
+        // Les tuples sources sont rejoués en boucle pour atteindre le volume cible.
         statement.push_str(&plan.tuples[(offset + row_index) % plan.tuples.len()]);
     }
     statement.push_str(";\n");
     statement
 }
 
+/// Transforme une ligne source en liste de valeurs SQL, en gardant NULL distinct.
 fn render_tuple(values: &[Option<String>]) -> String {
     let literals = values
         .iter()
@@ -428,11 +494,15 @@ fn render_tuple(values: &[Option<String>]) -> String {
     format!("({literals})")
 }
 
+/// Protège un identifiant SQL en doublant les guillemets internes.
 fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
+/// Protège une valeur textuelle afin qu'elle puisse être relue par PostgreSQL.
 fn quote_literal(value: &str) -> String {
+    // Les chaînes E'...' permettent d'échapper explicitement les antislashs
+    // et les caractères de contrôle issus des valeurs PostgreSQL.
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -452,7 +522,9 @@ fn quote_literal(value: &str) -> String {
     format!("E'{escaped}'")
 }
 
+/// Complète le fichier avec un commentaire et des espaces sans ajouter de lignes.
 fn write_sql_padding<W: Write>(writer: &mut W, padding: u64) -> Result<()> {
+    // Un commentaire final complète exactement la taille sans ajouter de données.
     if padding >= 2 {
         writer.write_all(b"--")?;
     }
@@ -471,8 +543,10 @@ fn write_sql_padding<W: Write>(writer: &mut W, padding: u64) -> Result<()> {
     Ok(())
 }
 
+/// Convertit une taille lisible en nombre entier d'octets.
 fn parse_size(input: &str) -> std::result::Result<u64, String> {
     let input = input.trim();
+    // Le préfixe numérique peut être fractionnaire; tout le suffixe est l'unité.
     let split_at = input
         .find(|character: char| !character.is_ascii_digit() && character != '.')
         .unwrap_or(input.len());
@@ -484,6 +558,7 @@ fn parse_size(input: &str) -> std::result::Result<u64, String> {
         return Err(format!("invalid size value: {input}"));
     }
 
+    // Mo/MB sont décimaux; MiB utilise les puissances de deux.
     let multiplier = match unit.trim().to_ascii_lowercase().as_str() {
         "" | "b" | "o" => 1_u64,
         "kb" | "ko" => 1_000,
@@ -505,11 +580,13 @@ fn parse_size(input: &str) -> std::result::Result<u64, String> {
 }
 
 #[cfg(test)]
+/// Vérifie les conversions, l'échappement SQL et la génération sans serveur PostgreSQL.
 mod tests {
     use super::*;
     use postgres::config::Host;
     use std::net::Ipv4Addr;
 
+    /// Les suffixes décimaux et binaires correspondent à des tailles différentes.
     #[test]
     fn parses_si_and_iec_sizes() {
         assert_eq!(parse_size("200Mo").unwrap(), 200_000_000);
@@ -517,6 +594,7 @@ mod tests {
         assert_eq!(parse_size("512").unwrap(), 512);
     }
 
+    /// Les nombres négatifs, unités inconnues et valeurs non numériques sont refusés.
     #[test]
     fn rejects_invalid_size_values() {
         assert!(parse_size("-1Mo").is_err());
@@ -524,12 +602,14 @@ mod tests {
         assert!(parse_size("NaN").is_err());
     }
 
+    /// Les apostrophes, antislashs et guillemets d'identifiants sont échappés.
     #[test]
     fn escapes_sql_literals_and_identifiers() {
         assert_eq!(quote_literal("O'Brien\\path\n"), "E'O''Brien\\\\path\\n'");
         assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
     }
 
+    /// L'IP sert au socket TCP tandis que le nom interne sert à valider TLS.
     #[test]
     fn uses_the_public_ip_but_the_certificate_dns_name() {
         let mut config = Config::new();
@@ -543,6 +623,7 @@ mod tests {
         assert_eq!(config.get_hostaddrs(), &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
     }
 
+    /// Le fichier atteint la taille exacte et ne contient que des INSERT de données.
     #[test]
     fn generates_only_data_statements_at_the_requested_size() {
         let plans = [TablePlan {
@@ -563,6 +644,7 @@ mod tests {
         assert_eq!(sql.matches("E'Jane'").count() as u64, stats.rows_written);
     }
 
+    /// Un fichier trop petit est refusé avant le début de l'écriture.
     #[test]
     fn rejects_a_target_too_small_for_one_insert() {
         let plans = [TablePlan {
