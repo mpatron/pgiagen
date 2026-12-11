@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    fs::File,
+    fs::{self, File},
     io::{self, BufWriter, Write},
     path::PathBuf,
 };
@@ -35,6 +35,10 @@ struct Args {
     /// PostgreSQL password; prefer the PGPASSWORD environment variable
     #[arg(long, env = "PGPASSWORD", hide_env_values = true)]
     password: Option<String>,
+
+    /// Trusted PEM CA certificate for servers using a private or self-signed CA
+    #[arg(long, env = "PGSSLROOTCERT")]
+    ssl_root_cert: Option<PathBuf>,
 
     /// Source database to read
     #[arg(long, env = "PGDATABASE")]
@@ -83,13 +87,20 @@ fn main() -> Result<()> {
         config.password(password);
     }
 
-    let tls_connector = native_tls::TlsConnector::builder()
-        .build()
-        .context("could not initialize TLS")?;
+    let mut tls_builder = native_tls::TlsConnector::builder();
+    if let Some(path) = &args.ssl_root_cert {
+        let pem = fs::read(path)
+            .with_context(|| format!("could not read CA certificate {}", path.display()))?;
+        let certificate = native_tls::Certificate::from_pem(&pem)
+            .with_context(|| format!("invalid PEM CA certificate {}", path.display()))?;
+        tls_builder.add_root_certificate(certificate);
+    }
+    let tls_connector = tls_builder.build().context("could not initialize TLS")?;
     let tls = postgres_native_tls::MakeTlsConnector::new(tls_connector);
-    let mut client = config
-        .connect(tls)
-        .context("could not connect to the source PostgreSQL database using TLS")?;
+    let mut client = config.connect(tls).context(
+        "could not connect to the source PostgreSQL database using TLS; \
+             for a private CA, provide its trusted PEM certificate with --ssl-root-cert",
+    )?;
 
     let loaded_tables = load_table_plans(&mut client, &args.schema)?;
     for (table, reason) in &loaded_tables.skipped {

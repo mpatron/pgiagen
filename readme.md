@@ -12,6 +12,10 @@ des lignes dupliquées continuent ainsi de référencer des lignes existantes.
 export PGPASSWORD="$(kubectl get secret --namespace dvdrental dvdrentaldb-app-secret \
   -o jsonpath='{.data.password}' | base64 -d)"
 
+kubectl -n dvdrental get secret dvdrentaldb-ca \
+  -o jsonpath='{.data.ca\.crt}' \
+  | base64 --decode > /tmp/dvdrental-ca.pem
+
 cargo run --release -- \
   --size 200Mo \
   --host postgresql.ssg-data.fr \
@@ -19,6 +23,7 @@ cargo run --release -- \
   --username "$(kubectl get secret --namespace dvdrental dvdrentaldb-app-secret \
     -o jsonpath='{.data.username}' | base64 -d)" \
   --database dvdrentaldb \
+  --ssl-root-cert /tmp/dvdrental-ca.pem \
   > monfichier200Mo.sql
 ```
 
@@ -31,7 +36,10 @@ taille cible.
 
 On peut aussi fournir le mot de passe via `--password` ou écrire directement
 dans un chemin avec `--output chemin.sql`. La connexion PostgreSQL utilise TLS
-avec validation du certificat du serveur.
+avec validation du certificat du serveur. Si le serveur utilise une autorité
+de certification privée, fournir son certificat PEM de confiance avec
+`--ssl-root-cert` ou la variable `PGSSLROOTCERT`. Obtenir ce certificat auprès
+de l'administrateur de la base; la validation du certificat n'est pas désactivée.
 
 ## Limites de la première version
 
@@ -50,12 +58,18 @@ avec validation du certificat du serveur.
 - La taille est celle du script SQL, pas celle que les données occuperont
   après exécution dans PostgreSQL.
 
-Les paramètres de connexion `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` et
-`PGDATABASE` peuvent aussi être utilisés via l'environnement.
+Les paramètres de connexion `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE` et `PGSSLROOTCERT` peuvent aussi être utilisés via l'environnement.
 
 ## Développement
 
 ```bash
 cargo test
 cargo run -- --help
+```
+
+```bash
+kubectl -n dvdrental get secret dvdrentaldb-ca \
+  -o jsonpath='{.data.ca\.crt}' \
+  | base64 --decode > /tmp/dvdrental-ca.pem
 ```
