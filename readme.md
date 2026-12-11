@@ -24,6 +24,7 @@ cargo run --release -- \
     -o jsonpath='{.data.username}' | base64 -d)" \
   --database dvdrentaldb \
   --ssl-root-cert /tmp/dvdrental-ca.pem \
+  --ssl-hostname dvdrentaldb-rw \
   > monfichier200Mo.sql
 ```
 
@@ -39,7 +40,11 @@ dans un chemin avec `--output chemin.sql`. La connexion PostgreSQL utilise TLS
 avec validation du certificat du serveur. Si le serveur utilise une autorité
 de certification privée, fournir son certificat PEM de confiance avec
 `--ssl-root-cert` ou la variable `PGSSLROOTCERT`. Obtenir ce certificat auprès
-de l'administrateur de la base; la validation du certificat n'est pas désactivée.
+de l'administrateur de la base. Si le nom DNS du certificat diffère du nom
+public utilisé pour la connexion, fournir le nom DNS du certificat avec
+`--ssl-hostname`. Le programme résout alors `--host` pour joindre l'adresse IP
+publique, tout en vérifiant le certificat pour ce nom DNS. La validation TLS
+n'est pas désactivée.
 
 ## Limites de la première version
 

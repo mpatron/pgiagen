@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{self, BufWriter, Write},
+    net::{IpAddr, ToSocketAddrs},
     path::PathBuf,
 };
 
@@ -39,6 +40,10 @@ struct Args {
     /// Trusted PEM CA certificate for servers using a private or self-signed CA
     #[arg(long, env = "PGSSLROOTCERT")]
     ssl_root_cert: Option<PathBuf>,
+
+    /// Expected DNS name in the TLS certificate when it differs from --host
+    #[arg(long)]
+    ssl_hostname: Option<String>,
 
     /// Source database to read
     #[arg(long, env = "PGDATABASE")]
@@ -79,10 +84,15 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let mut config = Config::new();
     config
-        .host(&args.host)
         .port(args.port)
         .user(&args.username)
         .dbname(&args.database);
+    configure_hosts(
+        &mut config,
+        &args.host,
+        args.port,
+        args.ssl_hostname.as_deref(),
+    )?;
     if let Some(password) = &args.password {
         config.password(password);
     }
@@ -99,7 +109,8 @@ fn main() -> Result<()> {
     let tls = postgres_native_tls::MakeTlsConnector::new(tls_connector);
     let mut client = config.connect(tls).context(
         "could not connect to the source PostgreSQL database using TLS; \
-             for a private CA, provide its trusted PEM certificate with --ssl-root-cert",
+             for a private CA, provide its trusted PEM certificate with --ssl-root-cert; \
+             if the certificate DNS name differs from --host, set --ssl-hostname",
     )?;
 
     let loaded_tables = load_table_plans(&mut client, &args.schema)?;
@@ -126,6 +137,35 @@ fn main() -> Result<()> {
         "Generated {} bytes of SQL with {} INSERT rows.",
         stats.bytes_written, stats.rows_written
     );
+    Ok(())
+}
+
+fn configure_hosts(
+    config: &mut Config,
+    host: &str,
+    port: u16,
+    ssl_hostname: Option<&str>,
+) -> Result<()> {
+    let Some(ssl_hostname) = ssl_hostname else {
+        config.host(host);
+        return Ok(());
+    };
+
+    let resolved_addresses = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("could not resolve PostgreSQL host {host}"))?;
+    let mut seen_addresses = HashSet::new();
+    let addresses: Vec<IpAddr> = resolved_addresses
+        .map(|address| address.ip())
+        .filter(|address| seen_addresses.insert(*address))
+        .collect();
+    if addresses.is_empty() {
+        bail!("PostgreSQL host {host} resolved to no IP addresses");
+    }
+
+    for address in addresses {
+        config.host(ssl_hostname).hostaddr(address);
+    }
     Ok(())
 }
 
@@ -467,6 +507,8 @@ fn parse_size(input: &str) -> std::result::Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use postgres::config::Host;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn parses_si_and_iec_sizes() {
@@ -486,6 +528,19 @@ mod tests {
     fn escapes_sql_literals_and_identifiers() {
         assert_eq!(quote_literal("O'Brien\\path\n"), "E'O''Brien\\\\path\\n'");
         assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn uses_the_public_ip_but_the_certificate_dns_name() {
+        let mut config = Config::new();
+
+        configure_hosts(&mut config, "127.0.0.1", 5432, Some("dvdrentaldb-rw")).unwrap();
+
+        assert_eq!(
+            config.get_hosts(),
+            &[Host::Tcp("dvdrentaldb-rw".to_owned())]
+        );
+        assert_eq!(config.get_hostaddrs(), &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
     }
 
     #[test]
