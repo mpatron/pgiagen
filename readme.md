@@ -90,4 +90,17 @@ cargo run -- --help
 kubectl -n dvdrental get secret dvdrentaldb-ca \
   -o jsonpath='{.data.ca\.crt}' \
   | base64 --decode > /tmp/dvdrental-ca.pem
+
+cargo run --release -- \
+  --size 1Go \
+  --host postgresql.ssg-data.fr \
+  --port 5432 \
+  --username "$(kubectl get secret --namespace dvdrental dvdrentaldb-app-secret \
+    -o jsonpath='{.data.username}' | base64 -d)" \
+  --database dvdrentaldb \
+  --ssl-root-cert /tmp/dvdrental-ca.pem \
+  --ssl-hostname dvdrentaldb-rw \
+  > monfichier1Go.sql
+
+PGPASSWORD=$(kubectl get secret --namespace dvdrental dvdrentaldb-app-secret -o jsonpath="{.data.password}" | base64 -d) psql -h postgresql.ssg-data.fr -p 5432 -U $(kubectl get secret --namespace dvdrental dvdrentaldb-app-secret -o jsonpath="{.data.username}" | base64 -d) -d dvdrentaldb < monfichier1Go.sql
 ```
